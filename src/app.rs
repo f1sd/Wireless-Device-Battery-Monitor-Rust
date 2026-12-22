@@ -426,9 +426,11 @@ impl Io for Logged<'_> {
 }
 
 fn report() {
-    let mut log = format!("BatteryRust {}\r\n\r\nHID-устройства (VID:PID, страница:назначение, вход/выход/feature):\r\n", env!("CARGO_PKG_VERSION"));
+    let mut log = format!("BatteryRust {}\r\n", env!("CARGO_PKG_VERSION"));
+    log += &format!("\r\n{}\r\n", strip::state());
     let talk = TALK.lock().unwrap_or_else(|e| e.into_inner());
     let all = hid::enumerate();
+    log += "HID-устройства (VID:PID, страница:назначение, вход/выход/feature):\r\n";
     for c in &all {
         log += &format!("  {:04X}:{:04X}  {:04X}:{:04X}  {}/{}/{}  {}\r\n", c.vid, c.pid, c.page, c.usage, c.in_len, c.out_len, c.feat_len, hid::product(c));
     }
@@ -484,7 +486,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 strip::place();
             }
             _ => {
-                strip::ensure();
+                let _ = strip::ensure();
                 strip::place();
             }
         },
@@ -502,7 +504,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             PostQuitMessage(0);
         }
         _ if msg != 0 && msg == TASKBAR_CREATED.load(SeqCst) => {
-            strip::ensure();
+            let _ = strip::ensure();
             strip::paint();
         }
         _ => {}
@@ -510,10 +512,33 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
     DefWindowProcW(h, msg, wp, lp)
 }
 
+unsafe fn message(text: &str) {
+    MessageBoxW(null_mut(), wide(text).as_ptr(), windows_sys::w!("BatteryRust"), MB_OK | MB_ICONWARNING);
+}
+
+/// Новый запуск заменяет уже работающую копию: так обновление .exe не требует диспетчера задач.
+unsafe fn single_instance() -> bool {
+    for _ in 0..50 {
+        let m = CreateMutexW(null(), 0, windows_sys::w!("BatteryRustSingleInstance"));
+        if !m.is_null() && GetLastError() != ERROR_ALREADY_EXISTS {
+            return true;
+        }
+        if !m.is_null() {
+            CloseHandle(m);
+        }
+        let old = FindWindowW(windows_sys::w!("BatteryRustMain"), null());
+        if !old.is_null() {
+            PostMessageW(old, WM_CLOSE, 0, 0);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
 pub fn run() {
     unsafe {
-        let mutex = CreateMutexW(null(), 0, windows_sys::w!("BatteryRustSingleInstance"));
-        if mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
+        if !single_instance() {
+            message("Старая копия программы не закрывается. Завершите BatteryRust в диспетчере задач и запустите снова.");
             return;
         }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -531,7 +556,9 @@ pub fn run() {
         MAIN.store(h as isize, SeqCst);
         WAKE.store(CreateEventW(null(), 0, 0, null()) as isize, SeqCst);
         strip::init(h, WM_CLICK, WM_BAR_MOVED);
-        strip::ensure();
+        if let Err(code) = strip::ensure() {
+            message(&format!("Не удалось добавить полоску на панель задач (ошибка Windows {code})."));
+        }
         update_strip();
         // Страховка раз в 5 с, если проводник перезапустился или перекрыл полоску. Windows объединяет её с другими таймерами.
         SetCoalescableTimer(h, T_GUARD, 5000, None, 1000);

@@ -56,6 +56,7 @@ pub fn init(notify: HWND, click: u32, moved: u32) {
             ..zeroed()
         };
         RegisterClassW(&wc);
+        InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_TAB_CLASSES });
     }
 }
 
@@ -76,15 +77,16 @@ fn taskbar() -> HWND {
 }
 
 /// Создаёт полоску, если её нет (первый запуск, перезапуск проводника).
-pub fn ensure() {
+/// Err(код Windows): панель есть, но полоску создать не удалось.
+pub fn ensure() -> Result<(), u32> {
     unsafe {
         if !WND.get().is_null() && IsWindow(WND.get()) != 0 && IsWindow(BAR.get()) != 0 {
-            return;
+            return Ok(());
         }
         destroy();
         let bar = taskbar();
         if bar.is_null() {
-            return;
+            return Ok(());
         }
         let inst = GetModuleHandleW(null());
         let w = CreateWindowExW(
@@ -95,7 +97,7 @@ pub fn ensure() {
             0, 0, 1, 1, bar, null_mut(), inst, null(),
         );
         if w.is_null() {
-            return;
+            return Err(GetLastError());
         }
         WND.set(w);
         BAR.set(bar);
@@ -114,6 +116,7 @@ pub fn ensure() {
         SendMessageW(tip, TTM_SETMAXTIPWIDTH, 0, 600);
         SendMessageW(tip, TTM_ADDTOOLW, 0, &tool(windows_sys::w!("") as *mut u16) as *const _ as LPARAM);
         paint();
+        Ok(())
     }
 }
 
@@ -472,4 +475,22 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         _ => {}
     }
     DefWindowProcW(h, msg, wp, lp)
+}
+
+/// Состояние полоски для отчёта.
+pub fn state() -> String {
+    unsafe {
+        let (mut b, mut t, mut w): (RECT, RECT, RECT) = (zeroed(), zeroed(), zeroed());
+        let bar = taskbar();
+        let strip = FindWindowExW(bar, null_mut(), windows_sys::w!("BatteryRustStrip"), null());
+        GetWindowRect(bar, &mut b);
+        GetWindowRect(find_child(bar, "TrayNotifyWnd"), &mut t);
+        GetWindowRect(strip, &mut w);
+        let f = |r: &RECT| format!("{},{} {}x{}", r.left, r.top, r.right - r.left, r.bottom - r.top);
+        format!(
+            "Панель: {} ({})\r\nТрей: {}\r\nПолоска: {} ({}, видна: {})\r\n",
+            f(&b), if bar.is_null() { "нет" } else { "есть" }, f(&t), f(&w),
+            if strip.is_null() { "нет" } else { "есть" }, IsWindowVisible(strip) != 0
+        )
+    }
 }

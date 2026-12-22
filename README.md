@@ -9,7 +9,7 @@
 
 ## Скачать
 
-**[Скачать BatteryRust.exe](https://github.com/f1sd/Wireless-Device-Battery-Monitor-Rust/raw/main/BatteryRust.exe)** (версия 0.1.0, 367 КБ)
+**[Скачать BatteryRust.exe](https://github.com/f1sd/Wireless-Device-Battery-Monitor-Rust/raw/main/BatteryRust.exe)** (версия 0.1.1, 371 КБ)
 
 Положите файл в постоянную папку и запустите. Установка не нужна. При первом запуске включается автозапуск,
 отключить его можно в меню по правому клику. Файл не подписан, поэтому Windows может показать предупреждение:
