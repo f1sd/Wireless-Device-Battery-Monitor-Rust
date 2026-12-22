@@ -1,7 +1,6 @@
 //! Окно истории заряда. Создаётся по клику и полностью освобождается при закрытии.
 
 use crate::history::{self, Sample};
-use crate::protocol::Kind;
 use crate::settings::{self, wide};
 use std::cell::{Cell, RefCell};
 use std::mem::zeroed;
@@ -93,6 +92,25 @@ fn reload() {
     DATA.set(history::path().map(|p| history::load(&p, since)).unwrap_or_default());
 }
 
+/// Устройства в истории: ключ и последнее имя. Скрытые в меню не показываем.
+fn series() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = vec![];
+    DATA.with_borrow(|d| {
+        for s in d {
+            match out.iter_mut().find(|o| o.0 == s.key) {
+                Some(o) => {
+                    if o.1 != s.name {
+                        o.1 = s.name.clone();
+                    }
+                }
+                None => out.push((s.key.clone(), s.name.clone())),
+            }
+        }
+    });
+    out.retain(|o| !settings::hidden(&o.0));
+    out
+}
+
 /// После нового замера обновляет открытое окно.
 pub fn refresh() {
     if !WND.get().is_null() {
@@ -127,12 +145,11 @@ unsafe fn draw(h: HWND, out: HDC) {
     // Цвета GDI: 0x00BBGGRR.
     let (bg, fg, grid, tab) = if dark { (0x202020, 0xF0F0F0, 0x3A3A3A, 0x3C3C3C) } else { (0xFFFFFF, 0x202020, 0xE4E4E4, 0xE6E6E6) };
     let muted = if dark { 0xA0A0A0 } else { 0x6A6A6A };
-    let color = |k: Kind| match (k, dark) {
-        (Kind::Mouse, true) => 0xFFB060,
-        (Kind::Mouse, false) => 0xC46A00,
-        (Kind::Headset, true) => 0x50A8FF,
-        (Kind::Headset, false) => 0x1060D0,
-    };
+    // Мышь и наушники почти всегда первые две линии; цвета различимы на обоих фонах.
+    const DARK: [u32; 6] = [0x50A8FF, 0xFFB060, 0xE080D0, 0x60E0F0, 0xD0D060, 0xC0C0C0];
+    const LIGHT: [u32; 6] = [0x1060D0, 0xC46A00, 0x9A3090, 0x108898, 0x808000, 0x606060];
+    let color = |i: usize| (if dark { DARK } else { LIGHT })[i % 6];
+    let names = series();
     let green = if dark { 0x60D070 } else { 0x2C8A20 };
 
     let dc = CreateCompatibleDC(out);
@@ -143,7 +160,7 @@ unsafe fn draw(h: HWND, out: HDC) {
     let font = CreateFontW(-px(13), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0, windows_sys::w!("Segoe UI"));
     let of = SelectObject(dc, font);
 
-    let plot = RECT { left: px(56), top: px(60), right: c.right - px(24), bottom: c.bottom - px(44) };
+    let plot = RECT { left: px(56), top: px(60), right: c.right - px(24), bottom: c.bottom - px(74) };
     let (pw, ph) = (plot.right - plot.left, plot.bottom - plot.top);
     let end = now();
     let span = RANGES[RANGE.get()].1;
@@ -161,8 +178,8 @@ unsafe fn draw(h: HWND, out: HDC) {
             fill(big, RECT { left: 0, top: y, right: pw * SS, bottom: y + SS }, grid);
         }
         DATA.with_borrow(|data| {
-            for k in [Kind::Headset, Kind::Mouse] {
-                let pts: Vec<&Sample> = data.iter().filter(|s| s.kind == k && s.time >= start && s.time <= end).collect();
+            for (k, (key, _)) in names.iter().enumerate() {
+                let pts: Vec<&Sample> = data.iter().filter(|s| s.key == *key && s.time >= start && s.time <= end).collect();
                 let pos = |s: &Sample| (((s.time - start) as i64 * (pw as i64 * SS as i64) / span as i64) as i32, yy(s.percent as i32));
                 for (i, s) in pts.iter().enumerate() {
                     let c = if s.charging { green } else { color(k) };
@@ -223,11 +240,20 @@ unsafe fn draw(h: HWND, out: HDC) {
         }
         put(dc, name, r, fg, DT_CENTER);
     }
-    let mut x = c.right - px(24);
-    for (name, col, w) in [("Зарядка", green, 80), ("Мышь", color(Kind::Mouse), 66), ("Наушники", color(Kind::Headset), 92)] {
-        x -= px(w);
-        fill(dc, RECT { left: x, top: px(26), right: x + px(12), bottom: px(29) }, col);
-        put(dc, name, RECT { left: x + px(18), top: px(14), right: x + px(w), bottom: px(42) }, fg, DT_LEFT);
+    // Подписи линий под графиком.
+    let mut x = plot.left;
+    let y = c.bottom - px(38);
+    let green_name = [("Зарядка".to_string(), green)];
+    for (name, col) in names.iter().enumerate().map(|(i, (_, n))| (n.clone(), color(i))).chain(green_name) {
+        let w16: Vec<u16> = name.encode_utf16().collect();
+        let mut sz: SIZE = zeroed();
+        GetTextExtentPoint32W(dc, w16.as_ptr(), w16.len() as i32, &mut sz);
+        if x + px(18) + sz.cx > c.right {
+            break;
+        }
+        fill(dc, RECT { left: x, top: y + px(12), right: x + px(12), bottom: y + px(15) }, col);
+        put(dc, &name, RECT { left: x + px(18), top: y, right: x + px(18) + sz.cx, bottom: y + px(28) }, fg, DT_LEFT);
+        x += px(18) + sz.cx + px(20);
     }
     BitBlt(out, 0, 0, c.right, c.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, of);

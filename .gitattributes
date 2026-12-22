@@ -1,1 +1,4 @@
 *.exe binary
+*.png binary
+cpp/** linguist-vendored
+cpp/bridge.cpp -linguist-vendored

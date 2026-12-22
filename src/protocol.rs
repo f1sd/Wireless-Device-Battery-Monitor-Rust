@@ -1,16 +1,13 @@
-//! Протоколы устройств. Здесь нет вызовов Windows, поэтому всё проверяется обычными тестами.
+//! Запасные протоколы на Rust: для ревизий ATK и HyperX, которые не нашли драйверы из папки cpp.
+//! Здесь нет вызовов Windows, поэтому всё проверяется обычными тестами.
 //! Отправляются только запросы чтения, настройки устройств не меняются.
 //!
 //! Перенесено из BatteryHub (GPL-3.0-or-later), https://github.com/krisgfx9/Wireless-Device-Battery-Monitor:
 //! hyperx.cpp, kysona.cpp, atk_bitmouse.cpp.
 
+use crate::devices::Kind;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Kind {
-    Headset,
-    Mouse,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Proto {
@@ -126,6 +123,7 @@ pub fn manual(all: &[Coll], kind: Kind, vid: u16, pid: u16) -> Vec<(Proto, Coll)
                     out.push((Proto::Compx, c.clone()));
                 }
             }
+            _ => {}
         }
     }
     // Обычный канал батареи пробуем первым.

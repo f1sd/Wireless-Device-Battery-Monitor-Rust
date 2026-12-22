@@ -1,6 +1,6 @@
 //! Настройки в HKCU\Software\BatteryRust и автозапуск.
 
-use crate::protocol::Kind;
+use crate::devices::Kind;
 use std::ptr::null_mut;
 use windows_sys::Win32::System::Registry::*;
 
@@ -9,7 +9,6 @@ const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const NAME: &str = "BatteryRust";
 
 pub const AUTO: u32 = 0;
-pub const HIDDEN: u32 = 1;
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -36,9 +35,10 @@ fn set(name: &str, v: u32) {
 fn device_value(k: Kind) -> &'static str {
     if k == Kind::Mouse { "Mouse" } else { "Headset" }
 }
-/// AUTO, HIDDEN или vid << 16 | pid.
+/// AUTO или vid << 16 | pid.
 pub fn device(k: Kind) -> u32 {
-    get(device_value(k), AUTO)
+    // 1 означало «не показывать» в версии 0.1
+    Some(get(device_value(k), AUTO)).filter(|v| *v > 0xFFFF).unwrap_or(AUTO)
 }
 pub fn set_device(k: Kind, v: u32) {
     set(device_value(k), v)
@@ -54,6 +54,24 @@ pub fn offset() -> i32 {
 }
 pub fn set_offset(v: u32) {
     set("Offset", v)
+}
+
+const HIDDEN_KEY: &str = "Software\\BatteryRust\\Hidden";
+pub fn hidden(device_key: &str) -> bool {
+    read_dword(HIDDEN_KEY, device_key) == Some(1)
+}
+pub fn set_hidden(device_key: &str, on: bool) {
+    let v = on as u32;
+    unsafe {
+        RegSetKeyValueW(HKEY_CURRENT_USER, wide(HIDDEN_KEY).as_ptr(), wide(device_key).as_ptr(), REG_DWORD, &v as *const u32 as *const _, 4);
+    }
+}
+/// Пробовать устройства, которых нет в списках драйверов (по умолчанию выключено, как в оригинале).
+pub fn unknown() -> bool {
+    get("Unknown", 0) == 1
+}
+pub fn set_unknown(on: bool) {
+    set("Unknown", on as u32)
 }
 
 pub fn light_taskbar() -> bool {

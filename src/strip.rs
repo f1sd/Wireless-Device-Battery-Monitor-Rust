@@ -1,5 +1,6 @@
 //! Полоска слева от трея: дочернее окно панели задач. Перерисовывается только при изменениях.
 
+use crate::devices::Kind;
 use crate::settings::{self, wide};
 use std::cell::{Cell, RefCell};
 use std::mem::{size_of, zeroed};
@@ -14,10 +15,24 @@ use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-pub const HEADPHONE: u16 = 0xE7F6;
-pub const MOUSE: u16 = 0xE962;
+pub const BATTERY: u16 = 0xE996;
 const BOLT: u16 = 0xE945;
 const CHECK: u16 = 0xE73E;
+
+/// Значок из шрифта Windows.
+pub fn glyph(k: Kind) -> u16 {
+    match k {
+        Kind::Headset => 0xE7F6,
+        Kind::Mouse => 0xE962,
+        Kind::Keyboard => 0xE765,
+        Kind::Gamepad => 0xE7FC,
+        Kind::Speaker => 0xE7F5,
+        Kind::Microphone => 0xE720,
+        Kind::Touchpad => 0xEFA5,
+        Kind::Phone => 0xE8EA,
+        Kind::Other => 0xE772,
+    }
+}
 
 #[derive(Clone, PartialEq)]
 pub struct Item {
@@ -25,6 +40,7 @@ pub struct Item {
     pub text: String,
     pub percent: Option<u8>,
     pub charging: bool,
+    pub full: bool,
     pub dim: bool,
 }
 
@@ -389,8 +405,8 @@ pub fn paint() {
                     bars.push((x, y + th + bar_gap, w, (p as i32 * w + 50) / 100, c, a));
                 }
                 x += w;
-                if it.charging {
-                    let full = it.percent == Some(100);
+                if it.charging || it.full {
+                    let full = it.full || it.percent == Some(100);
                     let m = text_mask(&[if full { CHECK } else { BOLT }], marks);
                     x += px(4);
                     let w = m.w;

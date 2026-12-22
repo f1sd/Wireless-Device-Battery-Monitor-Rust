@@ -1,15 +1,16 @@
 //! Главный поток (окна, меню) и поток опроса. Между опросами оба спят в ожидании событий.
 
 use crate::history::{self, Sample};
-use crate::protocol::{self, Coll, Io, Kind, Proto, Reading};
-use crate::settings::{self, wide, AUTO, HIDDEN};
+use crate::devices::{self, detail_ru, level_ru, Device, Kind, Polled};
+use crate::protocol::{self, Coll, Io, Proto, Reading};
+use crate::settings::{self, wide, AUTO};
 use crate::strip::{self, Item};
-use crate::{graph, hid};
+use crate::{drivers, graph, hid};
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::SeqCst};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::ProcessStatus::EmptyWorkingSet;
@@ -29,14 +30,6 @@ const T_GUARD: usize = 3;
 /// Никто не трогал ПК: не опрашиваем, чтобы обмен с устройствами не мешал экрану гаснуть.
 const IDLE_MS: u32 = 60_000;
 
-struct Slot {
-    found: bool,
-    now: Reading,
-    last: Option<u8>,
-    name: String,
-    time: u64,
-}
-
 struct Choice {
     id: u32,
     name: String,
@@ -44,12 +37,12 @@ struct Choice {
 
 struct Shared {
     ready: bool,
-    slots: [Slot; 2],
+    devices: Vec<Device>,
+    unsupported: Vec<String>,
     choices: [Vec<Choice>; 2],
 }
 
-const EMPTY: Slot = Slot { found: false, now: Reading { online: false, percent: None, charging: false }, last: None, name: String::new(), time: 0 };
-static SHARED: Mutex<Shared> = Mutex::new(Shared { ready: false, slots: [EMPTY; 2], choices: [const { Vec::new() }; 2] });
+static SHARED: Mutex<Shared> = Mutex::new(Shared { ready: false, devices: vec![], unsupported: vec![], choices: [const { Vec::new() }; 2] });
 /// Держится, пока идёт обмен с устройствами: опрос и отчёт не должны мешать друг другу.
 static TALK: Mutex<()> = Mutex::new(());
 static RESCAN: AtomicBool = AtomicBool::new(true);
@@ -78,7 +71,6 @@ fn refresh(rescan: bool) {
 fn candidates(all: &[Coll], k: Kind) -> Vec<(Proto, Coll)> {
     match settings::device(k) {
         AUTO => protocol::detect(all, k),
-        HIDDEN => vec![],
         id => protocol::manual(all, k, (id >> 16) as u16, id as u16),
     }
 }
@@ -123,22 +115,57 @@ fn ask(cands: &[(Proto, Coll)]) -> Option<(Reading, usize)> {
 
 #[cfg(feature = "demo")]
 fn demo() {
+    let d = |key: &str, name: &str, kind, percent, charging| Polled {
+        key: key.into(), name: name.into(), level: String::new(), detail: String::new(), kind, percent: Some(percent),
+        charging, full: false, online: true, linked: true, grace: 0, vid: 0,
+    };
+    let mut pad = d("xinput", "Xbox controller 1", Kind::Gamepad, 55, false);
+    pad.level = "Medium".into();
     let mut s = shared();
-    let r = |p, c| Reading { online: true, percent: Some(p), charging: c };
-    let t = graph::now();
-    let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "missing") {
-        s.slots[1] = EMPTY;
-    } else {
-        s.slots[1] = Slot { found: true, now: r(64, true), last: Some(64), name: "ATK A9 Ultimate".into(), time: t };
-    }
-    let low = args.iter().any(|a| a == "low");
-    let p = if low { 15 } else { 87 };
-    s.slots[0] = Slot { found: true, now: r(p, false), last: Some(p), name: "HyperX Cloud III Wireless".into(), time: t };
+    devices::merge(&mut s.devices, vec![
+        d("h", "MCHOSE V9 Pro 2", Kind::Headset, 87, false),
+        d("m", "WLMouse Beast X 8K", Kind::Mouse, 64, true),
+        d("k", "MCHOSE G75 V2", Kind::Keyboard, 15, false),
+        pad,
+    ], graph::now());
+    s.unsupported.push("2.4G Wireless Receiver (1234:5678)".into());
     s.ready = true;
     drop(s);
     unsafe { PostMessageW(MAIN.load(SeqCst) as HWND, WM_RESULTS, 0, 0) };
 }
+
+/// Запасные протоколы: только для устройств, которых не нашли основные драйверы.
+fn fallback(cands: &[Vec<(Proto, Coll)>; 2], found: &mut Vec<Polled>) {
+    for (k, c) in KINDS.iter().zip(cands) {
+        let Some((_, first)) = c.first() else { continue };
+        let vid = first.vid;
+        let taken = found.iter().any(|d| d.vid == vid && d.kind == *k)
+            || shared().devices.iter().any(|d| d.vid == vid && d.kind == *k && !d.key.starts_with("rust:"));
+        if taken {
+            continue;
+        }
+        if let Some((r, i)) = ask(c) {
+            let c = &c[i].1;
+            found.push(Polled {
+                key: format!("rust:{:04X}:{:04X}", c.vid, c.pid),
+                name: name_of(c),
+                level: String::new(),
+                detail: String::new(),
+                kind: *k,
+                percent: r.percent,
+                charging: r.charging,
+                full: r.charging && r.percent == Some(100),
+                online: r.online,
+                linked: true,
+                grace: 1800,
+                vid,
+            });
+        }
+    }
+}
+
+/// Полный поиск повторяется так часто: вдруг проснулось то, что раньше молчало.
+const FULL_EVERY: Duration = Duration::from_secs(600);
 
 fn worker() {
     #[cfg(feature = "demo")]
@@ -150,64 +177,81 @@ fn worker() {
         history::prune(f, graph::now());
     }
     let mut cands: [Vec<(Proto, Coll)>; 2] = Default::default();
-    let mut written: [Option<Sample>; 2] = [None; 2];
-    let mut quick = 0;
+    let mut written: Vec<Sample> = vec![];
+    let mut last_full: Option<Instant> = None;
+    let mut extra = 0; // сколько ранних полных поисков осталось после запуска или подключения
     let mut forced = true;
     let mut first = true;
     loop {
+        let mut retry = None;
         if forced || idle_ms() < IDLE_MS {
             let talk = TALK.lock().unwrap_or_else(|e| e.into_inner());
-            // Список устройств перечитывается, только когда Windows сообщила об изменении.
-            if RESCAN.swap(false, SeqCst) {
+            let rescan = RESCAN.swap(false, SeqCst);
+            if rescan {
                 let all = hid::enumerate();
                 cands = KINDS.map(|k| candidates(&all, k));
                 let ch = KINDS.map(|k| choices(&all, k));
                 shared().choices = ch;
-                quick = 0;
+                extra = 3;
             }
-            let mut waiting = false;
-            for i in 0..2 {
-                let was_online = shared().slots[i].now.online;
-                let mut r = ask(&cands[i]);
-                if r.is_none() && was_online && !cands[i].is_empty() {
-                    std::thread::sleep(Duration::from_millis(250));
-                    r = ask(&cands[i]);
-                }
-                let name = cands[i].get(r.map_or(0, |v| v.1)).map(|c| name_of(&c.1)).unwrap_or_default();
-                let mut s = shared();
-                let slot = &mut s.slots[i];
-                if slot.name != name {
-                    slot.last = None; // другое устройство: старый процент к нему не относится
-                }
-                slot.name = name;
-                slot.found = !cands[i].is_empty();
-                slot.now = r.map(|v| v.0).unwrap_or_default();
-                if let Some(p) = slot.now.percent {
-                    slot.last = Some(p);
-                    slot.time = graph::now();
-                    let sample = Sample { time: slot.time, kind: KINDS[i], percent: p, charging: slot.now.charging };
-                    drop(s);
-                    if history::worth_writing(written[i].as_ref(), &sample) {
-                        if let Some(f) = &file {
-                            history::append(f, &sample);
-                        }
-                        written[i] = Some(sample);
+            let full = rescan || extra > 0 || last_full.is_none_or(|t| t.elapsed() >= FULL_EVERY);
+            let mut r = drivers::poll(full, settings::unknown());
+            // Приёмник иногда пропускает один запрос: переспрашиваем сразу, чтобы заряд не мигал.
+            let lost = shared().devices.iter().any(|d| d.online && !r.devices.iter().any(|p| p.key == d.key && p.fresh()) && !d.key.starts_with("rust:"));
+            if lost {
+                std::thread::sleep(Duration::from_millis(250));
+                for p in drivers::poll(false, settings::unknown()).devices {
+                    match r.devices.iter_mut().find(|o| o.key == p.key) {
+                        Some(o) if p.fresh() => *o = p,
+                        Some(_) => {}
+                        None => r.devices.push(p),
                     }
-                } else {
-                    waiting |= slot.found && slot.last.is_none();
                 }
             }
+            if full {
+                last_full = Some(Instant::now());
+                extra = (extra - 1).max(0);
+                shared().unsupported = std::mem::take(&mut r.unsupported);
+            }
+            retry = r.retry_ms;
+            fallback(&cands, &mut r.devices);
             drop(talk);
-            shared().ready = true;
+
+            let now = graph::now();
+            let mut s = shared();
+            devices::merge(&mut s.devices, r.devices, now);
+            s.ready = true;
+            let samples: Vec<Sample> = s
+                .devices
+                .iter()
+                // Уровень словами в график не пишем: его процент условный.
+                .filter(|d| d.online && d.level.is_empty())
+                .filter_map(|d| Some(Sample { time: now, percent: d.percent?, charging: d.charging || d.full, key: d.key.clone(), name: d.name.clone() }))
+                .collect();
+            drop(s);
+            for x in samples {
+                let i = written.iter().position(|w| w.key == x.key);
+                if history::worth_writing(i.map(|i| &written[i]), &x) {
+                    if let Some(f) = &file {
+                        history::append(f, &x);
+                    }
+                    match i {
+                        Some(i) => written[i] = x,
+                        None => written.push(x),
+                    }
+                }
+            }
             unsafe { PostMessageW(MAIN.load(SeqCst) as HWND, WM_RESULTS, 0, 0) };
-            quick = if waiting { quick + 1 } else { 0 };
             if first {
                 first = false;
                 trim();
             }
         }
-        // Мышь спала при запуске: несколько раз спросим чаще, потом обычный интервал.
-        let ms = if (1..=6).contains(&quick) { 10_000 } else { settings::interval_min() * 60_000 };
+        // После запуска или подключения дважды ищем повторно через 15 с: мышь могла спать.
+        let mut ms = if extra > 0 { 15_000 } else { settings::interval_min() * 60_000 };
+        if let Some(r) = retry {
+            ms = ms.min(r.max(1000));
+        }
         forced = unsafe { WaitForSingleObject(WAKE.load(SeqCst) as HANDLE, ms) } == WAIT_OBJECT_0;
     }
 }
@@ -225,53 +269,58 @@ fn title(k: Kind) -> &'static str {
     if k == Kind::Mouse { "Мышь" } else { "Наушники" }
 }
 
-fn describe(k: Kind, s: &Slot, ready: bool) -> String {
-    let t = title(k);
-    if !ready {
-        return format!("{t}: ищу…");
-    }
-    if !s.found {
-        return format!("{t}: не найдено, нажмите, чтобы выбрать");
-    }
-    let level = s.last.map_or("заряд неизвестен".into(), |p| format!("{p}%"));
-    let state = match (s.now.online, s.now.charging, s.now.percent) {
-        (true, true, Some(100)) => ", заряжено",
-        (true, true, _) => ", заряжается",
-        (true, false, _) => "",
+fn describe(d: &Device) -> String {
+    let level = match (d.level.is_empty(), d.percent) {
+        (false, _) => level_ru(&d.level),
+        (true, Some(p)) => format!("{p}%"),
+        _ => "заряд неизвестен".into(),
+    };
+    let detail = Some(detail_ru(&d.detail)).filter(|t| !t.is_empty()).map_or(String::new(), |t| format!(" ({t})"));
+    let state = match (d.online, d.full, d.charging) {
+        (true, true, _) => ", заряжено",
+        (true, _, true) => ", заряжается",
+        (true, ..) => "",
         _ => ", спит или выключено",
     };
-    let time = if s.time > 0 { format!(" ({})", graph::clock(s.time)) } else { String::new() };
-    format!("{}: {level}{state}{time}", s.name)
+    let time = if d.time > 0 { format!(" ({})", graph::clock(d.time)) } else { String::new() };
+    format!("{}: {level}{detail}{state}{time}", d.name)
 }
 
-/// Какие устройства сейчас на полоске, слева направо.
-fn visible() -> Vec<usize> {
-    (0..2).filter(|i| settings::device(KINDS[*i]) != HIDDEN).collect()
+fn visible(s: &Shared) -> Vec<&Device> {
+    s.devices.iter().filter(|d| d.shown() && !settings::hidden(&d.key)).collect()
 }
 
 fn update_strip() {
     let s = shared();
-    let vis = visible();
+    let vis = visible(&s);
     let mut items: Vec<Item> = vis
         .iter()
-        .map(|&i| {
-            let sl = &s.slots[i];
-            Item {
-                glyph: if KINDS[i] == Kind::Mouse { strip::MOUSE } else { strip::HEADPHONE },
-                text: if !s.ready { "…".into() } else { sl.last.filter(|_| sl.found).map_or("?".into(), |p| format!("{p}%")) },
-                percent: sl.last.filter(|_| sl.found),
-                charging: sl.now.charging,
-                dim: !sl.now.online,
-            }
+        .map(|d| Item {
+            glyph: strip::glyph(d.kind),
+            text: match (d.level.is_empty(), d.percent) {
+                (false, _) => level_ru(&d.level),
+                (true, Some(p)) => format!("{p}%"),
+                _ => "?".into(),
+            },
+            percent: d.percent,
+            charging: d.charging,
+            full: d.full,
+            dim: !d.online,
         })
         .collect();
-    let mut tip = vis.iter().map(|&i| describe(KINDS[i], &s.slots[i], s.ready)).collect::<Vec<_>>().join("\r\n");
-    drop(s);
+    let mut tip = vis.iter().map(|d| describe(d)).collect::<Vec<_>>().join("\r\n");
     if items.is_empty() {
-        // Всё скрыто: оставляем значок, иначе меню будет неоткуда открыть.
-        items.push(Item { glyph: 0xE996, text: "?".into(), percent: None, charging: false, dim: true });
-        tip = "Устройства скрыты. Правая кнопка: меню".into();
+        // Значок остаётся всегда, иначе меню будет неоткуда открыть.
+        let text = if s.ready { "?" } else { "…" };
+        items.push(Item { glyph: strip::BATTERY, text: text.into(), percent: None, charging: false, full: false, dim: true });
+        tip = match (s.ready, s.devices.is_empty()) {
+            (false, _) => "Ищу устройства…",
+            (_, true) => "Устройства не найдены. Нажмите, чтобы выбрать вручную",
+            _ => "Нет данных о заряде. Нажмите, чтобы открыть меню",
+        }
+        .into();
     }
+    drop(s);
     strip::set(items, &tip);
 }
 
@@ -280,9 +329,11 @@ const ID_HISTORY: usize = 2;
 const ID_AUTOSTART: usize = 3;
 const ID_REPORT: usize = 4;
 const ID_EXIT: usize = 5;
+const ID_UNKNOWN: usize = 6;
 const ID_INTERVAL: usize = 100;
 const ID_OFFSET: usize = 1000;
-const ID_DEVICE: usize = 10_000; // + 1000 на вид; 0 = авто, 1 = скрыть, 2.. = устройства
+const ID_SHOW: usize = 3000;
+const ID_DEVICE: usize = 10_000; // + 1000 на вид; 0 = авто, 1.. = устройства
 
 unsafe fn add(m: HMENU, id: usize, text: &str, checked: bool) {
     AppendMenuW(m, MF_STRING | if checked { MF_CHECKED } else { 0 }, id, wide(&text.replace('&', "&&")).as_ptr());
@@ -299,28 +350,37 @@ unsafe fn device_menu(i: usize) -> HMENU {
         AppendMenuW(m, MF_STRING | MF_GRAYED, 0, windows_sys::w!("Подходящих устройств не видно"));
     }
     for (n, c) in s.choices[i].iter().enumerate().take(900) {
-        add(m, base + 2 + n, &c.name, cur == c.id);
+        add(m, base + 1 + n, &c.name, cur == c.id);
     }
-    drop(s);
-    AppendMenuW(m, MF_SEPARATOR, 0, null());
-    add(m, base + 1, "Не показывать", cur == HIDDEN);
     m
 }
 
-unsafe fn show_menu(h: HWND, only: Option<usize>) {
-    let m = if let Some(i) = only {
-        device_menu(i)
-    } else {
+unsafe fn show_menu(h: HWND) {
+    // Галочки должны менять то, что человек видел в меню, даже если опрос успел обновить список.
+    let mut keys: Vec<String> = vec![];
+    let m = {
         let m = CreatePopupMenu();
-        for i in 0..2 {
-            let text = if settings::device(KINDS[i]) == HIDDEN {
-                format!("{}: не показывается", title(KINDS[i]))
-            } else {
-                let s = shared();
-                describe(KINDS[i], &s.slots[i], s.ready).replace(", нажмите, чтобы выбрать", "")
-            };
-            AppendMenuW(m, MF_POPUP, device_menu(i) as usize, wide(&text.replace('&', "&&")).as_ptr());
+        let s = shared();
+        for d in s.devices.iter().filter(|d| d.shown()).take(100) {
+            add(m, ID_SHOW + keys.len(), &describe(d), !settings::hidden(&d.key));
+            keys.push(d.key.clone());
         }
+        if keys.is_empty() {
+            AppendMenuW(m, MF_STRING | MF_GRAYED, 0, if s.ready { windows_sys::w!("Устройства не найдены") } else { windows_sys::w!("Ищу устройства…") });
+        }
+        let sub = CreatePopupMenu();
+        for u in &s.unsupported {
+            AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, wide(&format!("Заряд не читается: {}", u.replace('&', "&&"))).as_ptr());
+        }
+        if !s.unsupported.is_empty() {
+            AppendMenuW(sub, MF_SEPARATOR, 0, null());
+        }
+        drop(s);
+        add(sub, ID_UNKNOWN, "Пробовать неизвестные устройства", settings::unknown());
+        for i in 0..2 {
+            AppendMenuW(sub, MF_POPUP, device_menu(i) as usize, wide(&format!("{} вручную", title(KINDS[i]))).as_ptr());
+        }
+        AppendMenuW(m, MF_POPUP, sub as usize, windows_sys::w!("Нет моего устройства"));
         AppendMenuW(m, MF_SEPARATOR, 0, null());
         add(m, ID_REFRESH, "Обновить сейчас", false);
         add(m, ID_HISTORY, "История заряда", false);
@@ -347,6 +407,12 @@ unsafe fn show_menu(h: HWND, only: Option<usize>) {
     let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, p.x, p.y, 0, h, null()) as usize;
     PostMessageW(h, WM_NULL, 0, 0);
     DestroyMenu(m);
+    if let Some(k) = cmd.checked_sub(ID_SHOW).and_then(|i| keys.get(i)) {
+        settings::set_hidden(k, !settings::hidden(k));
+        update_strip();
+        graph::refresh();
+        return;
+    }
     command(h, cmd);
 }
 
@@ -355,6 +421,10 @@ unsafe fn command(h: HWND, cmd: usize) {
         0 => {}
         ID_REFRESH => refresh(true),
         ID_HISTORY => graph::open(),
+        ID_UNKNOWN => {
+            settings::set_unknown(!settings::unknown());
+            refresh(true);
+        }
         ID_AUTOSTART => settings::set_autostart(!settings::autostart()),
         ID_REPORT => {
             std::thread::spawn(report);
@@ -366,8 +436,7 @@ unsafe fn command(h: HWND, cmd: usize) {
             let (i, n) = ((cmd - ID_DEVICE) / 1000, (cmd - ID_DEVICE) % 1000);
             let id = match n {
                 0 => AUTO,
-                1 => HIDDEN,
-                _ => match shared().choices[i].get(n - 2) {
+                _ => match shared().choices[i].get(n - 1) {
                     Some(c) => c.id,
                     None => return,
                 },
@@ -434,6 +503,17 @@ fn report() {
     for c in &all {
         log += &format!("  {:04X}:{:04X}  {:04X}:{:04X}  {}/{}/{}  {}\r\n", c.vid, c.pid, c.page, c.usage, c.in_len, c.out_len, c.feat_len, hid::product(c));
     }
+    log += "\r\nНайдено:\r\n";
+    {
+        let s = shared();
+        for d in &s.devices {
+            log += &format!("  {}  [{}]\r\n", describe(d), d.key);
+        }
+        for u in &s.unsupported {
+            log += &format!("  заряд не читается: {u}\r\n");
+        }
+    }
+    log += "\r\nЗапасные протоколы:";
     for k in KINDS {
         log += &format!("\r\n{} (настройка {:08X}):\r\n", title(k), settings::device(k));
         for (p, c) in candidates(&all, k) {
@@ -448,7 +528,7 @@ fn report() {
         }
     }
     drop(talk);
-    let Some(f) = history::path().map(|p| p.with_file_name("devices.txt")) else { return };
+    let Some(f) = history::folder().map(|p| p.join("devices.txt")) else { return };
     if let Some(d) = f.parent() {
         let _ = std::fs::create_dir_all(d);
     }
@@ -464,12 +544,11 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             graph::refresh();
         }
         WM_CLICK => {
-            let slot = visible().get(wp).copied();
-            let found = slot.is_some_and(|i| shared().slots[i].found);
-            match slot {
-                Some(_) if lp == 0 && found => graph::open(),
-                Some(i) if lp == 0 => show_menu(h, Some(i)),
-                _ => show_menu(h, None),
+            let any = !visible(&shared()).is_empty();
+            if lp == 0 && any {
+                graph::open();
+            } else {
+                show_menu(h);
             }
         }
         // Событий бывает много подряд: ставим полоску один раз, когда всё успокоится.
@@ -501,6 +580,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_THEMECHANGED => strip::paint(),
         WM_DESTROY => {
             strip::destroy();
+            // Закрываем сеансы с AirPods; если идёт опрос, ждать его не будем.
+            if TALK.try_lock().is_ok() {
+                drivers::shutdown();
+            }
             PostQuitMessage(0);
         }
         _ if msg != 0 && msg == TASKBAR_CREATED.load(SeqCst) => {
@@ -562,7 +645,7 @@ pub fn run() {
         update_strip();
         // Страховка раз в 5 с, если проводник перезапустился или перекрыл полоску. Windows объединяет её с другими таймерами.
         SetCoalescableTimer(h, T_GUARD, 5000, None, 1000);
-        std::thread::Builder::new().stack_size(128 * 1024).spawn(worker).ok();
+        std::thread::Builder::new().spawn(worker).ok();
 
         let mut m: MSG = zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
