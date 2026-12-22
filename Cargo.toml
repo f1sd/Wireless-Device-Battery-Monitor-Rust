@@ -1,0 +1,28 @@
+[package]
+name = "battery-rs"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Заряд беспроводной мыши и наушников на панели задач Windows"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Accessibility",
+  "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader",
+  "Win32_System_Registry", "Win32_System_Threading", "Win32_System_IO",
+  "Win32_System_SystemInformation", "Win32_System_Time", "Win32_System_ProcessStatus",
+  "Win32_Storage_FileSystem", "Win32_Devices_DeviceAndDriverInstallation",
+  "Win32_Devices_HumanInterfaceDevice", "Win32_Security",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[features]
+# Показывает выдуманные показания вместо опроса: только для проверки внешнего вида.
+demo = []
