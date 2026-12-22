@@ -7,6 +7,16 @@
 Лицензия та же: GPL-3.0-or-later, см. LICENSE. Сведения о кадрах ATK сверены также с
 [mouse_tray](https://github.com/Fan4Metal/mouse_tray) и [HaloBattery](https://github.com/HeyOkay/HaloBattery).
 
+## Скачать
+
+**[Скачать BatteryRust.exe](https://github.com/f1sd/Wireless-Device-Battery-Monitor-Rust/raw/main/BatteryRust.exe)** (версия 0.1.0, 367 КБ)
+
+Положите файл в постоянную папку и запустите. Установка не нужна. При первом запуске включается автозапуск,
+отключить его можно в меню по правому клику. Файл не подписан, поэтому Windows может показать предупреждение:
+«Подробнее», затем «Выполнить в любом случае».
+
+Это тестовая версия: на настоящих устройствах она ещё не проверена.
+
 ## Сборка
 
 На Windows с установленным Rust: `cargo build --release`, результат в `target\release\battery-rs.exe`.
