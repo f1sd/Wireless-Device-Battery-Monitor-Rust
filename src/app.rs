@@ -117,7 +117,7 @@ fn ask(cands: &[(Proto, Coll)]) -> Option<(Reading, usize)> {
 fn demo() {
     let d = |key: &str, name: &str, kind, percent, charging| Polled {
         key: key.into(), name: name.into(), level: String::new(), detail: String::new(), kind, percent: Some(percent),
-        charging, full: false, online: true, linked: true, grace: 0, vid: 0,
+        charging, full: false, online: true, linked: true, wired: false, grace: 0, vid: 0,
     };
     let mut pad = d("xinput", "Xbox controller 1", Kind::Gamepad, 55, false);
     pad.level = "Medium".into();
@@ -125,9 +125,9 @@ fn demo() {
     devices::merge(&mut s.devices, vec![
         d("h", "MCHOSE V9 Pro 2", Kind::Headset, 87, false),
         d("m", "WLMouse Beast X 8K", Kind::Mouse, 64, true),
-        d("k", "MCHOSE G75 V2", Kind::Keyboard, 15, false),
+        d("k", "X68HE", Kind::Keyboard, 0, false),
         pad,
-    ], graph::now());
+    ], &Default::default(), graph::now());
     s.unsupported.push("2.4G Wireless Receiver (1234:5678)".into());
     s.ready = true;
     drop(s);
@@ -157,6 +157,7 @@ fn fallback(cands: &[Vec<(Proto, Coll)>; 2], found: &mut Vec<Polled>) {
                 full: r.charging && r.percent == Some(100),
                 online: r.online,
                 linked: true,
+                wired: false,
                 grace: 1800,
                 vid,
             });
@@ -176,6 +177,7 @@ fn worker() {
     if let Some(f) = &file {
         history::prune(f, graph::now());
     }
+    let memory = file.as_ref().map(|f| history::last(&history::load(f, 0))).unwrap_or_default();
     let mut cands: [Vec<(Proto, Coll)>; 2] = Default::default();
     let mut written: Vec<Sample> = vec![];
     let mut last_full: Option<Instant> = None;
@@ -197,7 +199,7 @@ fn worker() {
             let full = rescan || extra > 0 || last_full.is_none_or(|t| t.elapsed() >= FULL_EVERY);
             let mut r = drivers::poll(full, settings::unknown());
             // Приёмник иногда пропускает один запрос: переспрашиваем сразу, чтобы заряд не мигал.
-            let lost = shared().devices.iter().any(|d| d.online && !r.devices.iter().any(|p| p.key == d.key && p.fresh()) && !d.key.starts_with("rust:"));
+            let lost = shared().devices.iter().any(|d| d.online && !d.wired && !r.devices.iter().any(|p| p.key == d.key && p.fresh()) && !d.key.starts_with("rust:"));
             if lost {
                 std::thread::sleep(Duration::from_millis(250));
                 for p in drivers::poll(false, settings::unknown()).devices {
@@ -219,7 +221,7 @@ fn worker() {
 
             let now = graph::now();
             let mut s = shared();
-            devices::merge(&mut s.devices, r.devices, now);
+            devices::merge(&mut s.devices, r.devices, &memory, now);
             s.ready = true;
             let samples: Vec<Sample> = s
                 .devices
@@ -270,6 +272,9 @@ fn title(k: Kind) -> &'static str {
 }
 
 fn describe(d: &Device) -> String {
+    if d.wired {
+        return format!("{}: проводное подключение", d.name);
+    }
     let level = match (d.level.is_empty(), d.percent) {
         (false, _) => level_ru(&d.level),
         (true, Some(p)) => format!("{p}%"),
@@ -282,7 +287,7 @@ fn describe(d: &Device) -> String {
         (true, ..) => "",
         _ => ", спит или выключено",
     };
-    let time = if d.time > 0 { format!(" ({})", graph::clock(d.time)) } else { String::new() };
+    let time = if d.time > 0 { format!(" ({})", graph::stamp(d.time)) } else { String::new() };
     format!("{}: {level}{detail}{state}{time}", d.name)
 }
 
@@ -297,11 +302,12 @@ fn update_strip() {
         .iter()
         .map(|d| Item {
             glyph: strip::glyph(d.kind),
-            text: match (d.level.is_empty(), d.percent) {
+            wired: d.wired,
+            text: if d.wired { String::new() } else { match (d.level.is_empty(), d.percent) {
                 (false, _) => level_ru(&d.level),
                 (true, Some(p)) => format!("{p}%"),
                 _ => "?".into(),
-            },
+            } },
             percent: d.percent,
             charging: d.charging,
             full: d.full,
@@ -312,7 +318,7 @@ fn update_strip() {
     if items.is_empty() {
         // Значок остаётся всегда, иначе меню будет неоткуда открыть.
         let text = if s.ready { "?" } else { "…" };
-        items.push(Item { glyph: strip::BATTERY, text: text.into(), percent: None, charging: false, full: false, dim: true });
+        items.push(Item { glyph: strip::BATTERY, wired: false, text: text.into(), percent: None, charging: false, full: false, dim: true });
         tip = match (s.ready, s.devices.is_empty()) {
             (false, _) => "Ищу устройства…",
             (_, true) => "Устройства не найдены. Нажмите, чтобы выбрать вручную",

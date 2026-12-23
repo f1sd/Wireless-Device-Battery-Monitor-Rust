@@ -60,6 +60,13 @@ pub fn clock(t: u64) -> String {
     format!("{h:02}:{m:02}")
 }
 
+/// Время замера; если он не сегодняшний, то с датой.
+pub fn stamp(t: u64) -> String {
+    let off = utc_offset();
+    let ((d, m, ..), (d2, m2, ..)) = (local(t as i64 + off), local(now() as i64 + off));
+    if (d, m) == (d2, m2) { clock(t) } else { format!("{d:02}.{m:02} {}", clock(t)) }
+}
+
 pub fn open() {
     unsafe {
         reload();
@@ -107,7 +114,8 @@ fn series() -> Vec<(String, String)> {
             }
         }
     });
-    out.retain(|o| !settings::hidden(&o.0));
+    // Одни нули: у устройства нет батареи (так писала версия 0.2.0).
+    out.retain(|o| !settings::hidden(&o.0) && DATA.with_borrow(|d| d.iter().any(|s| s.key == o.0 && s.percent > 0)));
     out
 }
 

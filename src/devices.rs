@@ -1,5 +1,10 @@
 //! Список устройств: сводит результаты опросов и помнит последний заряд уснувших.
 
+use std::collections::HashMap;
+
+/// Последний заряд из прошлых запусков: ключ -> (процент, время).
+pub type Memory = HashMap<String, (u8, u64)>;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
 pub enum Kind {
     Headset,
@@ -34,6 +39,7 @@ pub struct Polled {
     pub full: bool,
     pub online: bool, // включено и не спит
     pub linked: bool, // приёмник не говорит, что устройство выключено
+    pub wired: bool,  // подключено кабелем
     pub grace: u64,
     pub vid: u16,
 }
@@ -50,6 +56,7 @@ pub struct Device {
     pub full: bool,
     pub online: bool,
     pub linked: bool,
+    pub wired: bool, // на кабеле и без батареи: вместо процента рисуется провод
     pub time: u64, // когда получен percent
     pub seen: u64,
     pub grace: u64,
@@ -75,27 +82,38 @@ impl Polled {
     }
 }
 
-pub fn merge(list: &mut Vec<Device>, polled: Vec<Polled>, now: u64) {
+pub fn merge(list: &mut Vec<Device>, polled: Vec<Polled>, memory: &Memory, now: u64) {
     for d in list.iter_mut() {
         d.online = false;
         d.charging = false;
         d.full = false;
     }
-    for p in polled {
-        let fresh = p.fresh();
+    for mut p in polled {
         let i = list.iter().position(|d| d.key == p.key).unwrap_or_else(|| {
+            let old = memory.get(&p.key);
             list.push(Device {
-                key: p.key.clone(), name: String::new(), level: String::new(), detail: String::new(), kind: p.kind, percent: None,
-                charging: false, full: false, online: false, linked: false, time: 0, seen: 0, grace: 0, vid: p.vid,
+                key: p.key.clone(), name: String::new(), level: String::new(), detail: String::new(), kind: p.kind, percent: old.map(|o| o.0),
+                charging: false, full: false, online: false, linked: false, wired: false, time: old.map_or(0, |o| o.1), seen: 0, grace: 0, vid: p.vid,
             });
             list.len() - 1
         });
         let d = &mut list[i];
+        // 0% без единого другого замера: батареи нет, это пустое поле ответа (так делает проводная X68HE).
+        if p.percent == Some(0) && p.level.is_empty() && d.percent.is_none() {
+            p.percent = None;
+            p.wired |= p.kind == Kind::Keyboard;
+        }
+        let fresh = p.fresh();
         d.seen = now;
         d.linked = p.linked;
         d.grace = d.grace.max(p.grace);
         if d.name.is_empty() || (fresh && !p.name.is_empty()) {
             d.name = p.name;
+        }
+        d.wired = p.wired && p.online && !fresh && !d.known();
+        if d.wired {
+            d.online = true;
+            d.kind = p.kind;
         }
         if fresh {
             d.online = true;
@@ -108,7 +126,8 @@ pub fn merge(list: &mut Vec<Device>, polled: Vec<Polled>, now: u64) {
             d.time = now;
         }
     }
-    list.retain(|d| now.saturating_sub(d.seen) <= d.grace.max(MIN_GRACE));
+    // Отключённый кабель помнить незачем.
+    list.retain(|d| (d.online || !d.wired) && now.saturating_sub(d.seen) <= d.grace.max(MIN_GRACE));
     list.sort_by(|a, b| (a.kind, &a.name, &a.key).cmp(&(b.kind, &b.name, &b.key)));
 }
 
@@ -135,18 +154,18 @@ mod tests {
     fn p(key: &str, percent: Option<u8>, online: bool) -> Polled {
         Polled {
             key: key.into(), name: key.into(), level: String::new(), detail: String::new(), kind: Kind::Mouse, percent,
-            charging: online, full: false, online, linked: true, grace: 1800, vid: 1,
+            charging: online, full: false, online, linked: true, wired: false, grace: 1800, vid: 1,
         }
     }
     #[test]
     fn sleeping_keeps_level() {
         let mut l = vec![];
-        merge(&mut l, vec![p("a", Some(70), true)], 100);
-        merge(&mut l, vec![p("a", None, false)], 160);
+        merge(&mut l, vec![p("a", Some(70), true)], &Memory::new(), 100);
+        merge(&mut l, vec![p("a", None, false)], &Memory::new(), 160);
         assert_eq!((l[0].percent, l[0].online, l[0].charging, l[0].time), (Some(70), false, false, 100));
-        merge(&mut l, vec![], 1900);
+        merge(&mut l, vec![], &Memory::new(), 1900);
         assert_eq!(l.len(), 1, "ещё не прошло полчаса");
-        merge(&mut l, vec![], 2000);
+        merge(&mut l, vec![], &Memory::new(), 2000);
         assert!(l.is_empty());
     }
     #[test]
@@ -154,10 +173,49 @@ mod tests {
         let mut l = vec![];
         let mut x = p("a", None, false);
         x.linked = false;
-        merge(&mut l, vec![x], 1);
+        merge(&mut l, vec![x], &Memory::new(), 1);
         assert!(!l[0].shown());
-        merge(&mut l, vec![p("a", Some(5), true)], 2);
+        merge(&mut l, vec![p("a", Some(5), true)], &Memory::new(), 2);
         assert!(l[0].shown());
+    }
+    #[test]
+    fn wired_keyboard_shows_cable() {
+        let mut l = vec![];
+        let mut k = p("X68HE", Some(0), true);
+        k.kind = Kind::Keyboard;
+        k.charging = false;
+        for t in 1..3 {
+            merge(&mut l, vec![k.clone()], &Memory::new(), t);
+            assert!(l[0].wired && l[0].online && l[0].shown() && l[0].percent.is_none());
+        }
+        merge(&mut l, vec![], &Memory::new(), 3);
+        assert!(l.is_empty(), "кабель вынули");
+    }
+    #[test]
+    fn mouse_on_cable_keeps_percent() {
+        let mut l = vec![];
+        let mut m = p("m", Some(60), true);
+        m.wired = true;
+        merge(&mut l, vec![m.clone()], &Memory::new(), 1);
+        assert_eq!((l[0].percent, l[0].wired, l[0].charging), (Some(60), false, true));
+        m.percent = None; // один неудачный запрос
+        merge(&mut l, vec![m], &Memory::new(), 2);
+        assert_eq!((l[0].percent, l[0].wired), (Some(60), false));
+    }
+    #[test]
+    fn real_zero_after_level() {
+        let mut l = vec![];
+        merge(&mut l, vec![p("a", Some(1), true)], &Memory::new(), 1);
+        merge(&mut l, vec![p("a", Some(0), true)], &Memory::new(), 2);
+        assert_eq!((l[0].percent, l[0].wired), (Some(0), false));
+    }
+    #[test]
+    fn switched_off_is_remembered() {
+        let mut l = vec![];
+        let mut x = p("hyperx", None, false);
+        x.linked = false;
+        merge(&mut l, vec![x], &Memory::from([("hyperx".to_string(), (42, 7))]), 100);
+        assert_eq!((l[0].shown(), l[0].online, l[0].percent, l[0].time), (true, false, Some(42), 7));
     }
     #[test]
     fn words_and_order() {
@@ -167,7 +225,7 @@ mod tests {
         pad.level = "Medium".into();
         let mut h = p("h", Some(1), true);
         h.kind = Kind::Headset;
-        merge(&mut l, vec![pad, p("m", Some(2), true), h], 1);
+        merge(&mut l, vec![pad, p("m", Some(2), true), h], &Memory::new(), 1);
         assert_eq!(l.iter().map(|d| d.key.as_str()).collect::<Vec<_>>(), ["h", "m", "pad"]);
         assert!(l[2].known());
         assert_eq!(level_ru("Medium"), "средний");

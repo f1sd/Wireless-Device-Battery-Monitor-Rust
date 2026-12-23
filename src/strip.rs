@@ -37,6 +37,7 @@ pub fn glyph(k: Kind) -> u16 {
 #[derive(Clone, PartialEq)]
 pub struct Item {
     pub glyph: u16,
+    pub wired: bool, // провод вместо процента
     pub text: String,
     pub percent: Option<u8>,
     pub charging: bool,
@@ -350,6 +351,33 @@ unsafe fn text_mask(s: &[u16], f: HFONT) -> Mask {
     m
 }
 
+/// Провод со штекером USB. Нарисован сам: подходящего значка в шрифтах Windows нет.
+fn cable_mask(size: i32) -> Mask {
+    // Координаты в сетке 16x16.
+    let curve = |t: f32| {
+        let (a, b, c, d) = ((1.0 - t).powi(3), 3.0 * t * (1.0 - t).powi(2), 3.0 * t * t * (1.0 - t), t.powi(3));
+        (0.8 * a + 6.5 * b + 2.5 * c + 8.0 * d, 12.6 * a + 12.6 * b + 8.0 * c + 8.0 * d)
+    };
+    let cord: Vec<(f32, f32)> = (0..=24).map(|i| curve(i as f32 / 24.0)).collect();
+    let inside = |x: f32, y: f32| {
+        let body = (7.6..=11.8).contains(&x) && (5.0..=11.0).contains(&y);
+        let tip = (11.8..=15.4).contains(&x) && (6.2..=9.8).contains(&y);
+        let hollow = (11.8..=14.3).contains(&x) && (7.3..=8.7).contains(&y);
+        body || (tip && !hollow) || cord.iter().any(|(cx, cy)| (x - cx).powi(2) + (y - cy).powi(2) <= 0.42)
+    };
+    let mut m = Mask { w: size, h: size, a: vec![] };
+    for j in 0..size {
+        for i in 0..size {
+            let hits = (0..16).filter(|k| {
+                let at = |v: i32, s: i32| (v as f32 + (s as f32 + 0.5) / 4.0) * 16.0 / size as f32;
+                inside(at(i, k % 4), at(j, k / 4))
+            });
+            m.a.push((hits.count() * 255 / 16) as u8);
+        }
+    }
+    m
+}
+
 pub fn paint() {
     unsafe {
         let (wnd, bar) = (WND.get(), BAR.get());
@@ -395,6 +423,14 @@ pub fn paint() {
                 out.push(Piece { y: (h - m.h) / 2, m, x, c: fg, a });
                 x += w + px(6);
 
+                if it.wired {
+                    let m = cable_mask(px(16));
+                    let w = m.w;
+                    out.push(Piece { y: (h - m.h) / 2, m, x, c: fg, a });
+                    x += w;
+                    spans.push(x + px(6));
+                    continue;
+                }
                 let m = text_mask(&it.text.encode_utf16().collect::<Vec<_>>(), text);
                 let (w, th) = (m.w, m.h);
                 let with_bar = it.percent.is_some();

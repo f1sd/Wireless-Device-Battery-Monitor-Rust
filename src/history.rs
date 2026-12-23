@@ -62,6 +62,11 @@ pub fn load(file: &Path, since: u64) -> Vec<Sample> {
     text.lines().filter_map(parse).filter(|s| s.time >= since).collect()
 }
 
+/// Последний ненулевой заряд каждого устройства.
+pub fn last(samples: &[Sample]) -> crate::devices::Memory {
+    samples.iter().filter(|s| s.percent > 0).map(|s| (s.key.clone(), (s.percent, s.time))).collect()
+}
+
 /// Раз за запуск выбрасывает записи старше 30 дней.
 pub fn prune(file: &Path, now: u64) {
     let Ok(text) = std::fs::read_to_string(file) else { return };

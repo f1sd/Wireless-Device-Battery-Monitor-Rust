@@ -220,7 +220,7 @@ struct BridgeDevice {
     int graceSec;
     unsigned retryMs;
     unsigned short vid;
-    unsigned char charging, full, asleep, connected, unsupported, pad;
+    unsigned char charging, full, asleep, connected, unsupported, wired;
 };
 
 int bridge_poll(int full, int unknown, BridgeDevice* out, int cap) {
@@ -263,6 +263,7 @@ int bridge_poll(int full, int unknown, BridgeDevice* out, int cap) {
             b.asleep = s.asleep;
             b.connected = s.connected;
             b.unsupported = s.unsupported;
+            b.wired = s.via == L"USB cable" || s.via == L"USB";
         }
         return n;
     } catch (...) {

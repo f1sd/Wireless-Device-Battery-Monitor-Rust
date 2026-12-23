@@ -20,7 +20,7 @@ struct Raw {
     asleep: u8,
     connected: u8,
     unsupported: u8,
-    pad: u8,
+    wired: u8,
 }
 
 extern "C" {
@@ -39,6 +39,11 @@ pub struct Result {
 fn text(s: &[u16]) -> String {
     let n = s.iter().position(|c| *c == 0).unwrap_or(s.len());
     String::from_utf16_lossy(&s[..n]).trim().to_string()
+}
+
+/// Приёмник ATK называет себя, а не мышь: «Wireless mouse 8k dongle-L».
+fn name(s: String) -> String {
+    if s.to_lowercase().starts_with("wireless mouse 8k dongle") { "Мышь ATK".into() } else { s }
 }
 
 /// `full`: искать все известные устройства; иначе опросить только уже найденные.
@@ -63,7 +68,7 @@ pub fn poll(full: bool, unknown: bool) -> Result {
         }
         out.devices.push(Polled {
             key: text(&r.key),
-            name: text(&r.name),
+            name: name(text(&r.name)),
             level: text(&r.level),
             detail: text(&r.detail),
             kind: Kind::from_cpp(r.kind),
@@ -72,6 +77,7 @@ pub fn poll(full: bool, unknown: bool) -> Result {
             full: r.full != 0,
             online: r.connected != 0 && r.asleep == 0 && r.retry_ms == 0,
             linked: r.connected != 0,
+            wired: r.wired != 0,
             grace: r.grace.max(0) as u64,
             vid: r.vid,
         });
